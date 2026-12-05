@@ -20,16 +20,19 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import Index, func
+from sqlalchemy import Index, event, func
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer, joinedload
 import ast
 import json
 import socket
 import threading
+import time
+import urllib.error
 import urllib.request
 
-socket.setdefaulttimeout(10)
+socket.setdefaulttimeout(30)
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -79,12 +82,25 @@ def _is_configured_api_key(key: str) -> bool:
 
 _raw_gemini = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_API_KEY = _raw_gemini if _is_configured_api_key(_raw_gemini) else ""
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip()
 
 _raw_openrouter = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_API_KEY = _raw_openrouter if _is_configured_api_key(_raw_openrouter) else ""
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "liquid/lfm-3-1.7b:free")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free").strip() or "openrouter/free"
 
 AI_ENABLED = bool(OPENROUTER_API_KEY or GEMINI_API_KEY)
+
+# Thread-safe AI runtime state: dead model cache, provider cooldowns, and concurrency guards
+_ai_state_lock = threading.Lock()
+_dead_models: set[str] = set()
+_provider_cooldown_until: dict[str, float] = {"gemini": 0.0, "openrouter": 0.0}
+_gemini_discovery_cache: dict[str, object] = {
+    "expires_at": 0.0,
+    "mode": None,
+    "models": [],
+}
+_eval_inflight: dict[int, threading.Event] = {}
+_report_inflight: dict[int, threading.Event] = {}
 
 
 # Flask app
@@ -130,9 +146,20 @@ app.config.update(
 )
 
 
+if database_url.startswith("sqlite"):
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"connect_args": {"timeout": 15}}
+
 # Extensions
 
 db = SQLAlchemy(app)
+
+if database_url.startswith("sqlite"):
+    @event.listens_for(Engine, "connect")
+    def _set_sqlite_pragmas(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=15000")
+        cursor.close()
 migrate = Migrate(app, db)
 jwt = JWTManager(app)
 
@@ -926,90 +953,145 @@ def compute_overall_score(c, a, cx, o, cv) -> float:
     return round(weighted / total_w, 1)
 
 
-def evaluate_submission(submission_id: int):
-    """Run evaluation for a submission synchronously (called from thread)."""
-    with app.app_context():
+_topic_lock = threading.Lock()
+
+
+def _get_or_create_topic(name: str, slug: str) -> Topic:
+    """Safely retrieve or create a Topic across concurrent background threads."""
+    clean_slug = (slug or name or "general").strip().lower()[:120]
+    clean_name = (name or clean_slug.replace("-", " ").title()).strip()[:120]
+    with _topic_lock:
+        with db.session.no_autoflush:
+            topic = Topic.query.filter(
+                (Topic.slug == clean_slug) | (Topic.name == clean_name)
+            ).first()
+            if topic:
+                return topic
         try:
-            sub = db.session.get(Submission, submission_id)
-            if not sub:
-                return
-            ev = Evaluation.query.filter_by(submission_id=submission_id).first()
-            if not ev:
-                ev = Evaluation(submission_id=submission_id, status="pending")
-                db.session.add(ev)
+            with db.session.begin_nested():
+                topic = Topic(name=clean_name, slug=clean_slug)
+                db.session.add(topic)
                 db.session.flush()
+            return topic
+        except IntegrityError:
+            topic = Topic.query.filter(
+                (Topic.slug == clean_slug) | (Topic.name == clean_name)
+            ).first()
+            if topic:
+                return topic
+            raise
 
-            analysis = analyze_solution_with_ai(sub, sub.problem)
-            patterns = detect_patterns(sub.code, sub.language)
-            time_c = analysis.get("time_complexity") or estimate_complexity(sub.code, sub.language)[0]
-            space_c = analysis.get("space_complexity") or estimate_complexity(sub.code, sub.language)[1]
-            topic_slugs = detect_topics(sub.problem.slug if sub.problem else "", sub.code, sub.language)
 
-            c_score = score_correctness(sub)
-            a_score = score_approach(patterns)
-            cx_score = score_complexity(time_c, space_c)
-            o_score = score_optimization(sub.code, patterns, time_c)
-            cv_score = score_coverage(sub.user_id, topic_slugs)
-            overall = compute_overall_score(c_score, a_score, cx_score, o_score, cv_score)
+def evaluate_submission(submission_id: int, generate_report: bool = False):
+    """Run evaluation for a submission synchronously (called from thread)."""
+    with _ai_state_lock:
+        existing_evt = _eval_inflight.get(submission_id)
+        if existing_evt is not None:
+            evt_to_wait = existing_evt
+            is_owner = False
+        else:
+            evt_to_wait = threading.Event()
+            _eval_inflight[submission_id] = evt_to_wait
+            is_owner = True
 
-            ev.correctness_score = c_score
-            ev.approach_score = a_score
-            ev.complexity_score = cx_score
-            ev.optimization_score = o_score
-            ev.coverage_score = cv_score
-            ev.overall_score = overall
-            ev.time_complexity = time_c
-            ev.space_complexity = space_c
-            ev.expected_time_complexity = analysis.get("expected_time_complexity")
-            ev.expected_space_complexity = analysis.get("expected_space_complexity")
-            ev.is_optimal = analysis.get("is_optimal", True)
-            ev.ai_thought = analysis.get("ai_thought", "")
-            ev.expected_solution = analysis.get("expected_solution", "")
-            ev.detected_patterns = json.dumps(patterns)
-            ev.detected_topics = json.dumps(topic_slugs)
-            ev.status = "done"
-            ev.evaluated_at = datetime.now(timezone.utc)
+    if not is_owner:
+        evt_to_wait.wait(timeout=30)
+        return
 
-            # Update per-topic skill scores
-            for slug in topic_slugs:
-                topic = Topic.query.filter_by(slug=slug).first()
-                if not topic:
-                    name = slug.replace("-", " ").title()
-                    topic = Topic(name=name, slug=slug)
-                    db.session.add(topic)
-                    db.session.flush()
-                skill = SkillScore.query.filter_by(
-                    user_id=sub.user_id, topic_id=topic.id
-                ).first()
-                if not skill:
-                    skill = SkillScore(user_id=sub.user_id, topic_id=topic.id,
-                                       score=0.0, confidence=0.0, problems_seen=0)
-                    db.session.add(skill)
-                    db.session.flush()
-                # Exponential moving average of score
-                alpha = 0.4
-                skill.score = round(alpha * overall + (1 - alpha) * skill.score, 1)
-                skill.problems_seen += 1
-                skill.confidence = min(1.0, skill.problems_seen / 5.0)
-                skill.last_updated = datetime.now(timezone.utc)
-
-            db.session.commit()
-            logger.info("Evaluation done for submission %d: overall=%.1f", submission_id, overall)
-        except Exception as exc:
-            logger.exception("Evaluation failed for submission %d", submission_id)
+    user_id_for_report = None
+    try:
+        with app.app_context():
             try:
+                sub = db.session.get(Submission, submission_id)
+                if not sub:
+                    return
+                user_id_for_report = sub.user_id
                 ev = Evaluation.query.filter_by(submission_id=submission_id).first()
-                if ev:
-                    ev.status = "failed"
-                    ev.error_message = str(exc)
-                    db.session.commit()
-            except Exception:
+                if not ev:
+                    ev = Evaluation(submission_id=submission_id, status="pending")
+                    db.session.add(ev)
+                else:
+                    ev.status = "pending"
+                db.session.commit()
+
+                analysis = analyze_solution_with_ai(sub, sub.problem)
+                patterns = detect_patterns(sub.code, sub.language)
+                time_c = analysis.get("time_complexity") or estimate_complexity(sub.code, sub.language)[0]
+                space_c = analysis.get("space_complexity") or estimate_complexity(sub.code, sub.language)[1]
+                topic_slugs = detect_topics(sub.problem.slug if sub.problem else "", sub.code, sub.language)
+
+                c_score = score_correctness(sub)
+                a_score = score_approach(patterns)
+                cx_score = score_complexity(time_c, space_c)
+                o_score = score_optimization(sub.code, patterns, time_c)
+                cv_score = score_coverage(sub.user_id, topic_slugs)
+                overall = compute_overall_score(c_score, a_score, cx_score, o_score, cv_score)
+
+                ev.correctness_score = c_score
+                ev.approach_score = a_score
+                ev.complexity_score = cx_score
+                ev.optimization_score = o_score
+                ev.coverage_score = cv_score
+                ev.overall_score = overall
+                ev.time_complexity = time_c
+                ev.space_complexity = space_c
+                ev.expected_time_complexity = analysis.get("expected_time_complexity")
+                ev.expected_space_complexity = analysis.get("expected_space_complexity")
+                ev.is_optimal = analysis.get("is_optimal", True)
+                ev.ai_thought = analysis.get("ai_thought", "")
+                ev.expected_solution = analysis.get("expected_solution", "")
+                ev.detected_patterns = json.dumps(patterns)
+                ev.detected_topics = json.dumps(topic_slugs)
+                ev.status = "done"
+                ev.evaluated_at = datetime.now(timezone.utc)
+
+                # Update per-topic skill scores
+                for slug in topic_slugs:
+                    topic = _get_or_create_topic(slug.replace("-", " ").title(), slug)
+                    skill = SkillScore.query.filter_by(
+                        user_id=sub.user_id, topic_id=topic.id
+                    ).first()
+                    if not skill:
+                        skill = SkillScore(user_id=sub.user_id, topic_id=topic.id,
+                                           score=0.0, confidence=0.0, problems_seen=0)
+                        db.session.add(skill)
+                        db.session.flush()
+                    # Exponential moving average of score
+                    alpha = 0.4
+                    skill.score = round(alpha * overall + (1 - alpha) * skill.score, 1)
+                    skill.problems_seen += 1
+                    skill.confidence = min(1.0, skill.problems_seen / 5.0)
+                    skill.last_updated = datetime.now(timezone.utc)
+
+                db.session.commit()
+                logger.info("Evaluation done for submission %d: overall=%.1f", submission_id, overall)
+            except Exception as exc:
+                logger.exception("Evaluation failed for submission %d", submission_id)
                 db.session.rollback()
+                try:
+                    ev = Evaluation.query.filter_by(submission_id=submission_id).first()
+                    if ev:
+                        ev.status = "failed"
+                        ev.error_message = str(exc)
+                        db.session.commit()
+                except Exception:
+                    db.session.rollback()
+    finally:
+        with _ai_state_lock:
+            _eval_inflight.pop(submission_id, None)
+        evt_to_wait.set()
+
+    if generate_report and user_id_for_report:
+        generate_ai_report(user_id_for_report, force=False)
 
 
-def trigger_evaluation(submission_id: int):
-    """Fire-and-forget: run evaluation in a background thread."""
-    t = threading.Thread(target=evaluate_submission, args=(submission_id,), daemon=True)
+def trigger_evaluation(submission_id: int, generate_report: bool = False):
+    """Fire-and-forget: run evaluation (and optionally AI report) in a background thread."""
+    t = threading.Thread(
+        target=evaluate_submission,
+        args=(submission_id, generate_report),
+        daemon=True,
+    )
     t.start()
 
 
@@ -1018,10 +1100,10 @@ def trigger_evaluation(submission_id: int):
 # ============================================================
 
 def extract_json(text: str) -> dict:
-    """Robustly parse JSON from AI model text output, stripping any markdown."""
+    """Robustly parse JSON from AI model text output, stripping markdown/thinking blocks."""
     if not text:
         raise ValueError("Empty response from AI")
-    text = text.strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     if text.startswith("```"):
         lines = text.split("\n")
         if lines[0].startswith("```"):
@@ -1039,95 +1121,382 @@ def extract_json(text: str) -> dict:
         return json.loads(text, strict=False)
 
 
-def call_ai_api(prompt: str) -> tuple[dict, str]:
-    """Call configured AI APIs with candidate fallbacks and return (parsed_data, model_name)."""
-    # 1. Direct Gemini API if configured
-    if GEMINI_API_KEY:
-        gemini_model_pref = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
-        gemini_candidates = [
-            gemini_model_pref,
-            "gemini-1.5-flash",
-            "gemini-2.0-flash",
-            "gemini-1.5-flash-8b",
-            "gemini-1.5-pro",
-        ]
-        # Deduplicate while preserving priority order
-        seen_g = set()
-        gemini_models_to_try = [m for m in gemini_candidates if m and not (m in seen_g or seen_g.add(m))]
+_LEGACY_GEMINI_MODELS = {
+    "gemini-1.5-flash",
+    "gemini-1.5-flash-latest",
+    "gemini-1.5-flash-8b",
+    "gemini-1.5-pro",
+    "gemini-1.5-pro-latest",
+    "gemini-1.0-pro",
+}
+_GEMINI_FALLBACK_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-4-neon",
+]
+_OPENROUTER_FALLBACK_MODELS = [
+    "openrouter/free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+]
+_NON_TEXT_GEMINI_TERMS = (
+    "embedding", "imagen", "veo", "tts", "aqa", "robotics",
+    "computer-use", "audio", "live", "lyria", "bisect",
+)
 
-        for g_model in gemini_models_to_try:
+
+def _read_http_error(exc: urllib.error.HTTPError) -> tuple[int, str, int | None]:
+    """Extract status code, concise API error detail, and Retry-After seconds from HTTPError."""
+    status = getattr(exc, "code", 0) or 0
+    retry_after = None
+    try:
+        raw_ra = exc.headers.get("Retry-After") if exc.headers else None
+        if raw_ra and str(raw_ra).strip().isdigit():
+            retry_after = int(str(raw_ra).strip())
+    except Exception:
+        pass
+
+    detail = str(exc)
+    try:
+        raw_body = exc.read().decode("utf-8", errors="replace").strip()
+        if raw_body:
             try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent?key={GEMINI_API_KEY}"
-                payload = json.dumps({
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {
-                        "temperature": 0.1,
-                        "maxOutputTokens": 4096,
-                        "responseMimeType": "application/json"
-                    }
-                }).encode("utf-8")
-                headers = {
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": GEMINI_API_KEY,
-                }
-                req = urllib.request.Request(
-                    url, data=payload, headers=headers, method="POST"
-                )
-                with urllib.request.urlopen(req, timeout=6) as resp:
+                err_json = json.loads(raw_body)
+                if isinstance(err_json, dict):
+                    err_obj = err_json.get("error")
+                    if isinstance(err_obj, dict) and err_obj.get("message"):
+                        detail = str(err_obj["message"])
+                    elif err_json.get("message"):
+                        detail = str(err_json["message"])
+                    else:
+                        detail = raw_body
+            except Exception:
+                detail = raw_body
+    except Exception:
+        pass
+
+    detail = " ".join(detail.split())
+    if len(detail) > 220:
+        detail = detail[:217] + "..."
+    return status, detail, retry_after
+
+
+def _set_provider_cooldown(provider: str, seconds: float) -> None:
+    with _ai_state_lock:
+        _provider_cooldown_until[provider] = max(
+            _provider_cooldown_until.get(provider, 0.0),
+            time.monotonic() + max(1.0, seconds),
+        )
+
+
+def _get_provider_cooldown_remaining(provider: str) -> int:
+    with _ai_state_lock:
+        rem = _provider_cooldown_until.get(provider, 0.0) - time.monotonic()
+    return max(0, int(round(rem)))
+
+
+def _rank_gemini_model(name: str) -> tuple:
+    """Rank discovered Gemini models so fast, stable text/JSON models come first."""
+    low = name.lower()
+    is_gemini = 0 if low.startswith("gemini-") else 1
+    is_experimental = 1 if any(t in low for t in ("exp", "preview", "thinking")) else 0
+    preferred_order = [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-4-neon",
+    ]
+    exact_idx = preferred_order.index(low) if low in preferred_order else 99
+    is_fast = 0 if any(t in low for t in ("flash", "hydrogen", "lite")) else 1
+    return (is_gemini, exact_idx, is_experimental, is_fast, low)
+
+
+def _resolve_gemini_endpoint_and_models() -> tuple[str, list[str]]:
+    """Determine Gemini endpoint mode ('studio' vs 'express') and candidate models."""
+    now = time.monotonic()
+    with _ai_state_lock:
+        cached_exp = float(_gemini_discovery_cache.get("expires_at") or 0.0)
+        cached_mode = _gemini_discovery_cache.get("mode")
+        cached_models = list(_gemini_discovery_cache.get("models") or [])
+
+    if now < cached_exp and cached_mode in ("studio", "express"):
+        mode = str(cached_mode)
+        discovered = cached_models
+    else:
+        mode = "express" if GEMINI_API_KEY.startswith("AQ.") else "studio"
+        discovered = []
+        # Probe Google AI Studio /v1beta/models to verify endpoint & discover active models
+        probe_req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": GEMINI_API_KEY},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(probe_req, timeout=10) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                raw_models = []
+                for m in payload.get("models", []):
+                    methods = m.get("supportedGenerationMethods") or []
+                    if "generateContent" not in methods:
+                        continue
+                    m_name = str(m.get("name", "")).removeprefix("models/").strip()
+                    if not m_name:
+                        continue
+                    low = m_name.lower()
+                    if any(term in low for term in _NON_TEXT_GEMINI_TERMS):
+                        continue
+                    raw_models.append(m_name)
+                discovered = sorted(raw_models, key=_rank_gemini_model)
+                mode = "studio"
+                with _ai_state_lock:
+                    _gemini_discovery_cache["mode"] = mode
+                    _gemini_discovery_cache["models"] = discovered
+                    _gemini_discovery_cache["expires_at"] = now + 3600.0
+        except urllib.error.HTTPError as he:
+            status, detail, _ = _read_http_error(he)
+            if GEMINI_API_KEY.startswith("AQ.") and status in (400, 401, 403, 404):
+                mode = "express"
+                with _ai_state_lock:
+                    _gemini_discovery_cache["mode"] = mode
+                    _gemini_discovery_cache["models"] = []
+                    _gemini_discovery_cache["expires_at"] = now + 3600.0
+            elif status in (401, 403) or "api key not valid" in detail.lower() or "api_key_invalid" in detail.lower():
+                logger.warning("Gemini API key validation failed [HTTP %s]: %s", status, detail)
+                _set_provider_cooldown("gemini", 60)
+                return mode, []
+            else:
+                logger.debug("Gemini model discovery skipped [HTTP %s]: %s", status, detail)
+        except Exception as e:
+            logger.debug("Gemini model discovery failed: %s", e)
+
+    candidates: list[str] = []
+    if GEMINI_MODEL and GEMINI_MODEL.lower() not in _LEGACY_GEMINI_MODELS:
+        candidates.append(GEMINI_MODEL)
+    candidates.extend(discovered)
+    candidates.extend(_GEMINI_FALLBACK_MODELS)
+    if GEMINI_MODEL and GEMINI_MODEL not in candidates:
+        candidates.append(GEMINI_MODEL)
+
+    seen: set[str] = set()
+    with _ai_state_lock:
+        dead_snapshot = set(_dead_models)
+
+    models_to_try = []
+    for m in candidates:
+        if not m or m in seen:
+            continue
+        seen.add(m)
+        if f"gemini:{mode}:{m}" in dead_snapshot:
+            continue
+        models_to_try.append(m)
+        if len(models_to_try) >= 6:
+            break
+    return mode, models_to_try
+
+
+def _call_gemini(prompt: str, failure_reasons: list[str]) -> tuple[dict, str] | None:
+    """Attempt Gemini generation via AI Studio or Vertex Express Mode."""
+    cooldown_rem = _get_provider_cooldown_remaining("gemini")
+    if cooldown_rem > 0:
+        failure_reasons.append(f"gemini: cooldown active ({cooldown_rem}s remaining)")
+        return None
+
+    mode, models_to_try = _resolve_gemini_endpoint_and_models()
+    if not models_to_try:
+        failure_reasons.append("gemini: no valid models available (check GEMINI_API_KEY)")
+        return None
+
+    rate_limit_hits = 0
+    for g_model in models_to_try:
+        if mode == "express":
+            url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{g_model}:generateContent"
+        else:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent"
+
+        use_json_mime = True
+        for attempt_idx in range(2):
+            gen_cfg: dict[str, object] = {
+                "temperature": 0.1,
+                "maxOutputTokens": 4096,
+            }
+            if use_json_mime:
+                gen_cfg["responseMimeType"] = "application/json"
+
+            payload = json.dumps({
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": gen_cfg,
+            }).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": GEMINI_API_KEY,
+            }
+            req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=25) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     text = data["candidates"][0]["content"]["parts"][0]["text"]
                     return extract_json(text), f"google/{g_model}"
-            except Exception as e:
-                logger.warning("Direct Gemini API attempt failed for %s: %s", g_model, e)
-                continue
+            except urllib.error.HTTPError as he:
+                status, detail, retry_after = _read_http_error(he)
+                low_detail = detail.lower()
+                # Some models reject responseMimeType; retry once as plain text JSON
+                if attempt_idx == 0 and status == 400 and (
+                    "responsemimetype" in low_detail
+                    or "response_mime_type" in low_detail
+                    or "json mode" in low_detail
+                ):
+                    use_json_mime = False
+                    continue
 
-    # 2. OpenRouter API with multi-model fallback pool
+                logger.warning("Gemini (%s) failed for %s [HTTP %s]: %s", mode, g_model, status, detail)
+                failure_reasons.append(f"gemini/{g_model}: HTTP {status} ({detail})")
+
+                if status in (401, 403) or "api key not valid" in low_detail or "api_key_invalid" in low_detail:
+                    _set_provider_cooldown("gemini", 60)
+                    return None
+                if status == 404 or (status == 400 and ("not found" in low_detail or "not supported" in low_detail)):
+                    with _ai_state_lock:
+                        _dead_models.add(f"gemini:{mode}:{g_model}")
+                    break
+                if status == 429:
+                    rate_limit_hits += 1
+                    is_hard_quota = "limit: 0" in low_detail or "per_day" in low_detail or "quota exceeded" in low_detail
+                    if is_hard_quota or rate_limit_hits >= 2:
+                        wait_s = min(60, max(15, retry_after or 30))
+                        _set_provider_cooldown("gemini", wait_s)
+                        return None
+                    break
+                break
+            except Exception as e:
+                logger.warning("Gemini (%s) failed for %s: %s", mode, g_model, e)
+                failure_reasons.append(f"gemini/{g_model}: {e}")
+                break
+    return None
+
+
+def _call_openrouter(prompt: str, failure_reasons: list[str]) -> tuple[dict, str] | None:
+    """Attempt OpenRouter chat completion across verified free-tier models."""
+    cooldown_rem = _get_provider_cooldown_remaining("openrouter")
+    if cooldown_rem > 0:
+        failure_reasons.append(f"openrouter: cooldown active ({cooldown_rem}s remaining)")
+        return None
+
+    candidates: list[str] = []
+    if OPENROUTER_MODEL and OPENROUTER_MODEL != "liquid/lfm-3-1.7b:free":
+        candidates.append(OPENROUTER_MODEL)
+    candidates.extend(_OPENROUTER_FALLBACK_MODELS)
+    if OPENROUTER_MODEL and OPENROUTER_MODEL not in candidates:
+        candidates.append(OPENROUTER_MODEL)
+
+    seen: set[str] = set()
+    with _ai_state_lock:
+        dead_snapshot = set(_dead_models)
+    models_to_try = [
+        m for m in candidates
+        if m and not (m in seen or seen.add(m)) and f"openrouter:{m}" not in dead_snapshot
+    ]
+
+    rate_limit_hits = 0
+    for model in models_to_try:
+        payload = json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 2500,
+            "temperature": 0.2,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/chat/completions",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "http://localhost:5000",
+                "X-Title": "LearnSense AI",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                resp_body = json.loads(resp.read().decode("utf-8"))
+                if isinstance(resp_body, dict) and resp_body.get("error"):
+                    err_obj = resp_body["error"]
+                    status = int(err_obj.get("code") or 500) if isinstance(err_obj, dict) else 500
+                    detail = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj)
+                    logger.warning("OpenRouter model %s returned error [%s]: %s", model, status, detail)
+                    failure_reasons.append(f"openrouter/{model}: HTTP {status} ({detail})")
+                    if status in (401, 402, 403):
+                        _set_provider_cooldown("openrouter", 60)
+                        return None
+                    if status == 429:
+                        rate_limit_hits += 1
+                        if "per-day" in detail.lower() or "daily" in detail.lower() or rate_limit_hits >= 2:
+                            _set_provider_cooldown("openrouter", 45)
+                            return None
+                    continue
+
+                choice = resp_body["choices"][0]["message"]
+                content = choice.get("content") or choice.get("reasoning")
+                if content:
+                    try:
+                        parsed = extract_json(content)
+                        used_model = resp_body.get("model") or model
+                        return parsed, used_model
+                    except Exception as pe:
+                        logger.warning("Could not extract JSON from %s output: %s", model, pe)
+                        failure_reasons.append(f"openrouter/{model}: invalid JSON response")
+        except urllib.error.HTTPError as he:
+            status, detail, retry_after = _read_http_error(he)
+            low_detail = detail.lower()
+            logger.warning("OpenRouter model %s failed [HTTP %s]: %s", model, status, detail)
+            failure_reasons.append(f"openrouter/{model}: HTTP {status} ({detail})")
+
+            if status in (401, 402, 403):
+                _set_provider_cooldown("openrouter", 60)
+                return None
+            if status in (400, 404) and any(
+                t in low_detail for t in ("not found", "no endpoints", "invalid model", "does not exist")
+            ):
+                with _ai_state_lock:
+                    _dead_models.add(f"openrouter:{model}")
+                continue
+            if status == 429:
+                rate_limit_hits += 1
+                is_daily = "per-day" in low_detail or "daily" in low_detail or "credits" in low_detail
+                if is_daily or rate_limit_hits >= 2:
+                    wait_s = min(60, max(15, retry_after or 45))
+                    _set_provider_cooldown("openrouter", wait_s)
+                    return None
+                continue
+        except Exception as e:
+            logger.warning("OpenRouter model %s failed: %s", model, e)
+            failure_reasons.append(f"openrouter/{model}: {e}")
+            continue
+    return None
+
+
+def call_ai_api(prompt: str) -> tuple[dict, str]:
+    """Call configured AI APIs with candidate fallbacks and return (parsed_data, model_name)."""
+    failure_reasons: list[str] = []
+
+    if GEMINI_API_KEY:
+        res = _call_gemini(prompt, failure_reasons)
+        if res:
+            return res
+
     if OPENROUTER_API_KEY:
-        candidate_models = [
-            OPENROUTER_MODEL,
-            "liquid/lfm-3-1.7b:free",
-            "google/gemma-4-31b-it:free",
-            "google/gemma-4-26b-a4b-it:free",
-            "nvidia/nemotron-3.5-lightning:free",
-            "openrouter/free",
-        ]
-        seen = set()
-        models_to_try = [m for m in candidate_models if m and not (m in seen or seen.add(m))]
+        res = _call_openrouter(prompt, failure_reasons)
+        if res:
+            return res
 
-        for model in models_to_try:
-            try:
-                payload = json.dumps({
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 2500,
-                    "temperature": 0.2,
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    data=payload,
-                    headers={
-                        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                        "Content-Type": "application/json",
-                        "HTTP-Referer": "http://localhost:5000",
-                        "X-Title": "LearnSense AI",
-                    },
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    resp_body = json.loads(resp.read().decode("utf-8"))
-                    choice = resp_body["choices"][0]["message"]
-                    content = choice.get("content") or choice.get("reasoning")
-                    if content:
-                        try:
-                            parsed = extract_json(content)
-                            return parsed, model
-                        except Exception as pe:
-                            logger.warning("Could not extract JSON from %s output: %s", model, pe)
-            except Exception as e:
-                logger.warning("OpenRouter model %s failed: %s", model, e)
-                continue
-
-    raise RuntimeError("All AI API candidates were offline or rate-limited")
+    summary = "; ".join(failure_reasons[:4]) if failure_reasons else "no AI API key configured"
+    raise RuntimeError(f"AI API unavailable: {summary}")
 
 
 # ============================================================
@@ -1247,7 +1616,7 @@ def get_expected_complexity(slug: str, detected_patterns: list[str]) -> tuple[st
     return "O(n)", "O(1)"
 
 
-def analyze_solution_with_ai(submission, problem=None) -> dict:
+def analyze_solution_with_ai(submission, problem=None, allow_ai: bool = True) -> dict:
     """Analyze a single solution using AI (with canonical/rule fallback)."""
     if not problem and submission.problem:
         problem = submission.problem
@@ -1256,7 +1625,9 @@ def analyze_solution_with_ai(submission, problem=None) -> dict:
     code = submission.code or ""
     lang = submission.language or "cpp"
 
-    prompt = f"""You are an elite DSA Technical Interviewer and Algorithmic Complexity Evaluator.
+    ai_data = None
+    if allow_ai and AI_ENABLED:
+        prompt = f"""You are an elite DSA Technical Interviewer and Algorithmic Complexity Evaluator.
 Analyze the student's solution for the LeetCode problem "{title}" (slug: {slug}) written in {lang}.
 
 Student's code:
@@ -1282,9 +1653,6 @@ RULES:
 4. "ai_thought" must be insightful, constructive, and explain algorithmic trade-offs.
 5. "expected_solution" must be complete, idiomatic code in {lang}.
 6. Return ONLY valid JSON, with NO markdown backticks outside the JSON."""
-
-    ai_data = None
-    if AI_ENABLED:
         try:
             ai_data, model_name = call_ai_api(prompt)
             logger.info("AI solution analysis successful for '%s' using %s", title, model_name)
@@ -1390,145 +1758,158 @@ RULES:
 
 def generate_ai_report(user_id: int, force: bool = False):
     """Generate AI learning report and synchronize DSA skill scores."""
-    with app.app_context():
-        try:
-            user = db.session.get(User, user_id)
-            if not user:
-                return
+    while True:
+        with _ai_state_lock:
+            existing_evt = _report_inflight.get(user_id)
+            if existing_evt is None:
+                evt = threading.Event()
+                _report_inflight[user_id] = evt
+                break
+        existing_evt.wait(timeout=30)
+        if not force:
+            return
 
-            submissions = (
-                Submission.query
-                .options(joinedload(Submission.problem))
-                .filter_by(user_id=user_id, verdict="Accepted")
-                .order_by(Submission.submitted_at.desc())
-                .limit(50)
-                .all()
-            )
-
-            if not submissions:
-                return
-
-            sub_ids = ",".join(str(s.id) for s in submissions)
-            sub_hash = hashlib.sha256(sub_ids.encode()).hexdigest()[:16]
-
-            latest_report = (
-                AIReport.query.filter_by(user_id=user_id, status="done")
-                .order_by(AIReport.generated_at.desc())
-                .first()
-            )
-            if not force and latest_report and latest_report.submissions_hash == sub_hash:
-                return
-
-            # Ensure all submissions have done evaluations
-            sub_ids_list = [s.id for s in submissions]
-            evaluations = Evaluation.query.filter(
-                Evaluation.submission_id.in_(sub_ids_list),
-                Evaluation.status == "done"
-            ).all()
-
-            # Record or update pending report
-            record = (
-                AIReport.query.filter_by(user_id=user_id, status="pending")
-                .order_by(AIReport.created_at.desc())
-                .first()
-            )
-            if not record:
-                record = AIReport(
-                    user_id=user_id,
-                    content="{}",
-                    model_used=OPENROUTER_MODEL,
-                    status="pending",
-                    submissions_hash=sub_hash,
-                )
-                db.session.add(record)
-                db.session.commit()
-
-            report_data = None
-            model_used = "dsa-performance-engine (offline)"
-
-            # Call AI if enabled
-            if AI_ENABLED:
-                try:
-                    prompt = _build_report_prompt(user, submissions, evaluations)
-                    report_data, model_used = call_ai_api(prompt)
-                    logger.info("AI report obtained from %s for user %d", model_used, user_id)
-                except Exception as ai_err:
-                    logger.warning("AI API call failed (%s), using high-precision performance engine", ai_err)
-
-            # If AI was disabled or call failed, use robust algorithmic report
-            if not report_data:
-                report_data = _rule_based_report(user, submissions, evaluations)
-                model_used = "dsa-performance-engine (local)"
-
-            # Ensure overall_dsa_score & skill_level exist
-            if "overall_dsa_score" not in report_data or not report_data["overall_dsa_score"]:
-                t_scores = report_data.get("topic_scores", [])
-                if t_scores:
-                    report_data["overall_dsa_score"] = round(
-                        sum(t.get("score", 70) * t.get("problems_seen", 1) for t in t_scores) /
-                        max(1, sum(t.get("problems_seen", 1) for t in t_scores)), 1
-                    )
-                else:
-                    report_data["overall_dsa_score"] = 75.0
-            if "skill_level" not in report_data or not report_data["skill_level"]:
-                report_data["skill_level"] = _skill_label(report_data["overall_dsa_score"], min(1.0, len(submissions) / 5.0))
-
-            # Synchronize topic scores directly into skill_scores table
-            for item in report_data.get("topic_scores", []):
-                t_name = item.get("topic", "")
-                t_slug = item.get("slug") or t_name.lower().replace(" ", "-")
-                t_score = float(item.get("score", 70.0))
-                t_seen = int(item.get("problems_seen", 1))
-
-                topic = Topic.query.filter_by(slug=t_slug).first()
-                if not topic:
-                    topic = Topic(name=t_name, slug=t_slug)
-                    db.session.add(topic)
-                    db.session.flush()
-
-                skill = SkillScore.query.filter_by(user_id=user_id, topic_id=topic.id).first()
-                if not skill:
-                    skill = SkillScore(
-                        user_id=user_id,
-                        topic_id=topic.id,
-                        score=t_score,
-                        confidence=min(1.0, t_seen / 5.0),
-                        problems_seen=t_seen,
-                        last_updated=datetime.now(timezone.utc)
-                    )
-                    db.session.add(skill)
-                else:
-                    skill.score = round(0.5 * t_score + 0.5 * skill.score, 1)
-                    skill.problems_seen = max(skill.problems_seen, t_seen)
-                    skill.confidence = min(1.0, skill.problems_seen / 5.0)
-                    skill.last_updated = datetime.now(timezone.utc)
-
-            record.content = json.dumps(report_data)
-            record.model_used = model_used
-            record.status = "done"
-            record.submissions_hash = sub_hash
-            record.generated_at = datetime.now(timezone.utc)
-            db.session.commit()
-            logger.info("Report completed and skill scores synchronized for user %d using %s", user_id, model_used)
-
-        except Exception as exc:
-            logger.exception("AI report generation failed for user %d", user_id)
+    try:
+        with app.app_context():
             try:
+                user = db.session.get(User, user_id)
+                if not user:
+                    return
+
+                submissions = (
+                    Submission.query
+                    .options(joinedload(Submission.problem))
+                    .filter_by(user_id=user_id, verdict="Accepted")
+                    .order_by(Submission.submitted_at.desc())
+                    .limit(50)
+                    .all()
+                )
+
+                if not submissions:
+                    return
+
+                sub_ids = ",".join(str(s.id) for s in submissions)
+                sub_hash = hashlib.sha256(sub_ids.encode()).hexdigest()[:16]
+
+                latest_report = (
+                    AIReport.query.filter_by(user_id=user_id, status="done")
+                    .order_by(AIReport.generated_at.desc())
+                    .first()
+                )
+                if not force and latest_report and latest_report.submissions_hash == sub_hash:
+                    return
+
+                # Ensure all submissions have done evaluations
+                sub_ids_list = [s.id for s in submissions]
+                evaluations = Evaluation.query.filter(
+                    Evaluation.submission_id.in_(sub_ids_list),
+                    Evaluation.status == "done"
+                ).all()
+
+                # Record or update pending report
                 record = (
                     AIReport.query.filter_by(user_id=user_id, status="pending")
                     .order_by(AIReport.created_at.desc())
                     .first()
                 )
-                if record:
-                    user = db.session.get(User, user_id)
-                    fallback_report = _rule_based_report(user, [])
-                    record.content = json.dumps(fallback_report)
-                    record.model_used = "dsa-performance-engine (fallback)"
-                    record.status = "done"
-                    record.generated_at = datetime.now(timezone.utc)
+                if not record:
+                    record = AIReport(
+                        user_id=user_id,
+                        content="{}",
+                        model_used="pending",
+                        status="pending",
+                        submissions_hash=sub_hash,
+                    )
+                    db.session.add(record)
                     db.session.commit()
+
+                report_data = None
+                model_used = "dsa-performance-engine (offline)"
+
+                # Call AI if enabled
+                if AI_ENABLED:
+                    try:
+                        prompt = _build_report_prompt(user, submissions, evaluations)
+                        report_data, model_used = call_ai_api(prompt)
+                        logger.info("AI report obtained from %s for user %d", model_used, user_id)
+                    except Exception as ai_err:
+                        logger.warning("AI API call failed (%s), using high-precision performance engine", ai_err)
+
+                # If AI was disabled or call failed, use robust algorithmic report
+                if not report_data:
+                    report_data = _rule_based_report(user, submissions, evaluations)
+                    model_used = "dsa-performance-engine (local)"
+
+                # Ensure overall_dsa_score & skill_level exist
+                if "overall_dsa_score" not in report_data or not report_data["overall_dsa_score"]:
+                    t_scores = report_data.get("topic_scores", [])
+                    if t_scores:
+                        report_data["overall_dsa_score"] = round(
+                            sum(t.get("score", 70) * t.get("problems_seen", 1) for t in t_scores) /
+                            max(1, sum(t.get("problems_seen", 1) for t in t_scores)), 1
+                        )
+                    else:
+                        report_data["overall_dsa_score"] = 75.0
+                if "skill_level" not in report_data or not report_data["skill_level"]:
+                    report_data["skill_level"] = _skill_label(report_data["overall_dsa_score"], min(1.0, len(submissions) / 5.0))
+
+                # Synchronize topic scores directly into skill_scores table
+                for item in report_data.get("topic_scores", []):
+                    t_name = item.get("topic", "")
+                    t_slug = item.get("slug") or t_name.lower().replace(" ", "-")
+                    t_score = float(item.get("score", 70.0))
+                    t_seen = int(item.get("problems_seen", 1))
+
+                    topic = _get_or_create_topic(t_name, t_slug)
+
+                    skill = SkillScore.query.filter_by(user_id=user_id, topic_id=topic.id).first()
+                    if not skill:
+                        skill = SkillScore(
+                            user_id=user_id,
+                            topic_id=topic.id,
+                            score=t_score,
+                            confidence=min(1.0, t_seen / 5.0),
+                            problems_seen=t_seen,
+                            last_updated=datetime.now(timezone.utc)
+                        )
+                        db.session.add(skill)
+                    else:
+                        skill.score = round(0.5 * t_score + 0.5 * skill.score, 1)
+                        skill.problems_seen = max(skill.problems_seen, t_seen)
+                        skill.confidence = min(1.0, skill.problems_seen / 5.0)
+                        skill.last_updated = datetime.now(timezone.utc)
+
+                record.content = json.dumps(report_data)
+                record.model_used = model_used
+                record.status = "done"
+                record.submissions_hash = sub_hash
+                record.generated_at = datetime.now(timezone.utc)
+                db.session.commit()
+                logger.info("Report completed and skill scores synchronized for user %d using %s", user_id, model_used)
+
             except Exception:
+                logger.exception("AI report generation failed for user %d", user_id)
                 db.session.rollback()
+                try:
+                    record = (
+                        AIReport.query.filter_by(user_id=user_id, status="pending")
+                        .order_by(AIReport.created_at.desc())
+                        .first()
+                    )
+                    if record:
+                        user = db.session.get(User, user_id)
+                        fallback_report = _rule_based_report(user, [])
+                        record.content = json.dumps(fallback_report)
+                        record.model_used = "dsa-performance-engine (fallback)"
+                        record.status = "done"
+                        record.generated_at = datetime.now(timezone.utc)
+                        db.session.commit()
+                except Exception:
+                    db.session.rollback()
+    finally:
+        with _ai_state_lock:
+            _report_inflight.pop(user_id, None)
+        evt.set()
 
 
 def _rule_based_report(user, submissions, evaluations=None) -> dict:
@@ -1899,10 +2280,8 @@ def create_submission():
     db.session.add(submission)
     db.session.commit()
 
-    # Fire background evaluation
-    trigger_evaluation(submission.id)
-    # Check if AI report needs regeneration (throttled)
-    trigger_ai_report(user.id)
+    # Fire sequential background evaluation + AI report generation (avoids DB lock & API bursts)
+    trigger_evaluation(submission.id, generate_report=True)
 
     return jsonify({
         "success": True,
@@ -1948,9 +2327,12 @@ def build_problem_list_with_evaluations(latest):
     problems = []
     for s in latest:
         ev = s.evaluation or Evaluation.query.filter_by(submission_id=s.id).first()
-        if not ev or not ev.ai_thought or not ev.expected_solution:
+        if ev and ev.status == "pending":
+            # Background evaluation is in progress; avoid blocking dashboard or firing duplicate AI calls.
+            pass
+        elif not ev or not ev.ai_thought or not ev.expected_solution:
             try:
-                analysis = analyze_solution_with_ai(s, s.problem)
+                analysis = analyze_solution_with_ai(s, s.problem, allow_ai=False)
                 if not ev:
                     ev = Evaluation(submission_id=s.id)
                     db.session.add(ev)
@@ -2034,6 +2416,14 @@ def problem_detail(slug):
 
     latest = submissions[0]
     ev = latest.evaluation or Evaluation.query.filter_by(submission_id=latest.id).first()
+    if ev and ev.status == "pending":
+        with _ai_state_lock:
+            inflight_evt = _eval_inflight.get(latest.id)
+        if inflight_evt:
+            inflight_evt.wait(timeout=20)
+            db.session.expire_all()
+            ev = Evaluation.query.filter_by(submission_id=latest.id).first()
+
     if not ev or not ev.ai_thought or not ev.expected_solution:
         try:
             analysis = analyze_solution_with_ai(latest, problem)
@@ -2474,14 +2864,9 @@ def auto_evaluate_existing():
             logger.warning("auto_evaluate_existing warning: %s", e)
 
 
-# Run auto-eval on startup if in development
-if not IS_PROD:
-    try:
-        auto_evaluate_existing()
-    except Exception:
-        pass
-
 # Run (development only; use Gunicorn in production)
 
 if __name__ == "__main__":
+    if not IS_PROD:
+        threading.Thread(target=auto_evaluate_existing, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")), debug=False)

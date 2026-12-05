@@ -57,10 +57,10 @@ copy .env.example .env    # Windows
 # cp .env.example .env    # macOS / Linux
 ```
 
-Open `.env` (inside the `backend` folder) in your editor and add your **Gemini API Key**:
+Open `.env` (inside the `backend` folder) in your editor and add your **Gemini API Key** (LearnSense automatically detects the best active model, or you can optionally set `GEMINI_MODEL`):
 ```env
-GEMINI_API_KEY=AIzaSyYourGeminiAPIKeyHere
-GEMINI_MODEL=gemini-1.5-flash
+GEMINI_API_KEY=your_gemini_api_key_here
+# GEMINI_MODEL=gemini-3.8-flash
 ```
 
 Now start the server (run this while inside the `backend` directory):
@@ -131,10 +131,10 @@ Expected output:
 
 ## 🌐 Production Deployment
 
-To deploy LearnSense AI to production (Render, Railway, Heroku, etc.), check out the step-by-step guide in [DEPLOYMENT.md](file:///c:/Users/Sahil/Desktop/LearnSense-AI/DEPLOYMENT.md).
+To deploy LearnSense AI to production (Render, Railway, Heroku, etc.), check out the step-by-step guide in [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ---
 
 ## 📄 License
 
-This project is licensed under the MIT License - see the [LICENSE.md](file:///c:/Users/Sahil/Desktop/LearnSense-AI/LICENSE.md) file for details.
+This project is licensed under the MIT License - see the [LICENSE.md](LICENSE.md) file for details.

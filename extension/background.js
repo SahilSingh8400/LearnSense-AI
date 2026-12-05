@@ -36,7 +36,11 @@ async function request(path, options = {}) {
     });
     const refreshBody = await refreshResponse.json().catch(() => ({}));
     if (refreshResponse.ok && refreshBody.access_token) {
-      await setStorage({ authToken: refreshBody.access_token });
+      const updated = { authToken: refreshBody.access_token };
+      if (refreshBody.refresh_token) {
+        updated.refreshToken = refreshBody.refresh_token;
+      }
+      await setStorage(updated);
       headers.Authorization = "Bearer " + refreshBody.access_token;
       response = await fetch(API_BASE + path, { ...options, headers });
     }
@@ -82,9 +86,26 @@ async function syncAccepted(entry) {
   }
 }
 
+function getDashboardRoot() {
+  return API_BASE.replace(/\/api\/?$/, "");
+}
+
+function isAllowedDashboardUrl(targetUrl) {
+  try {
+    const target = new URL(targetUrl);
+    const expected = new URL(getDashboardRoot());
+    return (
+      (target.protocol === "https:" || target.protocol === "http:") &&
+      target.origin === expected.origin
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
 async function openDashboard() {
   const stored = await getStorage(["authToken"]);
-  const dashboardRoot = API_BASE.replace(/\/api\/?$/, "");
+  const dashboardRoot = getDashboardRoot();
 
   if (!stored.authToken) {
     await chrome.tabs.create({ url: dashboardRoot + "/extension-login.html" });
@@ -93,7 +114,11 @@ async function openDashboard() {
 
   try {
     const result = await request("/auth/dashboard-code", { method: "POST" });
-    await chrome.tabs.create({ url: result.url });
+    const targetUrl =
+      result && typeof result.url === "string" && isAllowedDashboardUrl(result.url)
+        ? result.url
+        : dashboardRoot + "/extension-login.html";
+    await chrome.tabs.create({ url: targetUrl });
     return { ok: true };
   } catch (error) {
     // Fallback: open local dashboard login
@@ -102,18 +127,63 @@ async function openDashboard() {
   }
 }
 
+function isExtensionPageSender(sender) {
+  const base = chrome.runtime.getURL("");
+  return Boolean(sender && sender.url && sender.url.startsWith(base) && !sender.tab);
+}
+
+function isLeetCodeSender(sender) {
+  try {
+    const url = sender && sender.tab && sender.tab.url ? new URL(sender.tab.url) : null;
+    return Boolean(url && url.protocol === "https:" && (url.hostname === "leetcode.com" || url.hostname.endsWith(".leetcode.com")));
+  } catch (_) {
+    return false;
+  }
+}
+
+function isDashboardSender(sender) {
+  try {
+    const url = sender && sender.tab && sender.tab.url ? new URL(sender.tab.url) : null;
+    if (!url) return false;
+    const expected = new URL(getDashboardRoot());
+    return url.origin === expected.origin || (url.hostname === "127.0.0.1" && url.port === expected.port);
+  } catch (_) {
+    return false;
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     try {
+      if (!sender || sender.id !== chrome.runtime.id || !message || typeof message.action !== "string") {
+        sendResponse({ ok: false, reason: "Unauthorized sender" });
+        return;
+      }
       if (message.action === "syncAccepted") {
+        if (!isLeetCodeSender(sender) && !isExtensionPageSender(sender)) {
+          sendResponse({ ok: false, reason: "Unauthorized sender" });
+          return;
+        }
         sendResponse(await syncAccepted(message.entry));
         return;
       }
       if (message.action === "openDashboard") {
+        if (!isExtensionPageSender(sender)) {
+          sendResponse({ ok: false, reason: "Unauthorized sender" });
+          return;
+        }
         sendResponse(await openDashboard());
         return;
       }
       if (message.action === "apiRequest") {
+        if (!isExtensionPageSender(sender)) {
+          sendResponse({ ok: false, reason: "Unauthorized sender" });
+          return;
+        }
+        if (typeof message.path !== "string" || !message.path.startsWith("/") || message.path.startsWith("//")) {
+          sendResponse({ ok: false, status: 400, reason: "Invalid API path" });
+          return;
+        }
         try {
           const data = await request(message.path, message.options || {});
           sendResponse({ ok: true, data });
@@ -127,28 +197,60 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       if (message.action === "saveAuth") {
-        const toStore = {
-          authToken: message.token,
-          refreshToken: message.refreshToken || "",
-        };
-        if (message.user) {
-          toStore.user = message.user;
-          await setStorage(toStore);
-        } else {
-          await setStorage(toStore);
+        if (!isExtensionPageSender(sender) && !isDashboardSender(sender)) {
+          sendResponse({ ok: false, reason: "Unauthorized sender" });
+          return;
+        }
+        if (typeof message.token !== "string" || !message.token) {
+          sendResponse({ ok: false, reason: "Invalid auth token" });
+          return;
+        }
+        const prev = await getStorage(["user"]);
+        let resolvedUser = message.user || null;
+        if (!resolvedUser) {
           try {
             const meData = await request("/me", {
               headers: { Authorization: "Bearer " + message.token },
             });
             if (meData && (meData.email || meData.name)) {
-              await setStorage({ user: meData });
+              resolvedUser = meData;
             }
           } catch (_) {}
         }
+        if (prev.user && resolvedUser && prev.user.id && resolvedUser.id && prev.user.id !== resolvedUser.id) {
+          await removeStorage(["stats", "history", "problemStats"]);
+        }
+        const toStore = {
+          authToken: message.token,
+          refreshToken: typeof message.refreshToken === "string" ? message.refreshToken : "",
+        };
+        if (resolvedUser) {
+          toStore.user = resolvedUser;
+        }
+        await setStorage(toStore);
         sendResponse({ ok: true });
         return;
       }
       if (message.action === "clearAuth") {
+        if (!isExtensionPageSender(sender) && !isDashboardSender(sender)) {
+          sendResponse({ ok: false, reason: "Unauthorized sender" });
+          return;
+        }
+        if (!message.skipRemoteLogout) {
+          const stored = await getStorage(["authToken", "refreshToken"]);
+          if (stored.authToken) {
+            try {
+              await fetch(API_BASE + "/auth/logout", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: "Bearer " + stored.authToken,
+                },
+                body: JSON.stringify({ refresh_token: stored.refreshToken || "" }),
+              });
+            } catch (_) {}
+          }
+        }
         await removeStorage([
           "authToken",
           "refreshToken",

@@ -157,9 +157,11 @@ Before deploying, scroll down to the **Environment Variables** section and add t
 | `DATABASE_URL` | *(Paste Internal Database URL from Step 2.1)* | Connection string to your Render PostgreSQL instance. |
 | `JWT_SECRET_KEY` | Click **Generate** (or enter a random 32+ character string) | Secret key used to sign and verify JWT authentication tokens. |
 | `FLASK_ENV` | `production` | Enables production security checks (e.g. strict CORS enforcement). |
+| `TRUST_PROXY` | `1` | Enables `ProxyFix` behind Render's reverse proxy so IP rate limits work per user. |
 | `DASHBOARD_ORIGIN` | `https://placeholder.onrender.com` *(temporary)* | Domain allowed to access backend via CORS. We update this in Section 3. |
 | `DASHBOARD_URL` | `https://placeholder.onrender.com` *(temporary)* | Base URL used when redirecting the user to the web dashboard. |
-| `JWT_ACCESS_MINUTES`| `1440` *(Optional, 1 day)* | Access-token lifetime; the extension refreshes it automatically using the refresh token. |
+| `EXTENSION_IDS` | *(Comma-separated 32-char extension IDs)* | Required in production so CORS allows your published extension origin. |
+| `JWT_ACCESS_MINUTES`| `60` *(Optional, 1 hour)* | Access-token lifetime; the extension refreshes and rotates it automatically using the refresh token. |
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -315,13 +317,14 @@ Chrome MV3 requires extensions to explicitly declare all domains they communicat
      "https://api.learnsense.ai/*"
    ],
    ```
-3. Add your Render backend domain wildcard pattern. You can also safely remove localhost if you are packaging for end-users:
+3. Update `"host_permissions"` **and** `"content_scripts"` (for `content-dashboard.js`) to your production domains and **remove** `http://localhost:5000/*` and `http://127.0.0.1:5000/*` before distributing to end users:
    ```json
    "host_permissions": [
      "https://leetcode.com/*",
      "https://learnsense-api.onrender.com/*"
    ],
    ```
+   Also update the `content-dashboard.js` match pattern in `manifest.json` from `http://localhost:5000/*` to your deployed dashboard URL (e.g., `"https://learnsense-dashboard.onrender.com/*"`), and set `EXTENSION_IDS` on the Render backend to your published extension ID from `chrome://extensions/`.
 4. Save the file.
 
 ---

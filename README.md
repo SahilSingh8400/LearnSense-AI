@@ -57,8 +57,12 @@ copy .env.example .env    # Windows
 # cp .env.example .env    # macOS / Linux
 ```
 
-Open `.env` (inside the `backend` folder) in your editor and add your **Gemini API Key** (LearnSense automatically detects the best active model, or you can optionally set `GEMINI_MODEL`):
+Open `.env` (inside the `backend` folder) in your editor, generate a strong random `JWT_SECRET_KEY`, and add your **Gemini API Key** (LearnSense automatically detects the best active model, or you can optionally set `GEMINI_MODEL`):
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
 ```env
+JWT_SECRET_KEY=paste_your_generated_random_secret_here
 GEMINI_API_KEY=your_gemini_api_key_here
 # GEMINI_MODEL=gemini-3.8-flash
 ```
@@ -124,7 +128,7 @@ curl http://localhost:5000/api/health
 ```
 Expected output:
 ```json
-{"status": "ok", "app": "LearnSense-AI"}
+{"database": "connected", "ok": true, "service": "LearnSense API"}
 ```
 
 ---

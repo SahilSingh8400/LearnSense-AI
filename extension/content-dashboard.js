@@ -3,6 +3,14 @@
 (function () {
   "use strict";
 
+  function isLearnSenseDashboardPage() {
+    var title = document.title || "";
+    if (title.indexOf("LearnSense") === -1) return false;
+    return Boolean(document.getElementById("app") || document.getElementById("auth-form"));
+  }
+
+  if (!isLearnSenseDashboardPage()) return;
+
   function syncAuthToExtension() {
     try {
       var token = localStorage.getItem("learnsense_access_token");
@@ -22,7 +30,7 @@
   function clearAuthFromExtension() {
     try {
       if (chrome && chrome.runtime && chrome.runtime.sendMessage) {
-        chrome.runtime.sendMessage({ action: "clearAuth" });
+        chrome.runtime.sendMessage({ action: "clearAuth", skipRemoteLogout: true });
       }
     } catch (e) {
       // Storage access or extension context invalidated

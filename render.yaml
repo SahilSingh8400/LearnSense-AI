@@ -3,8 +3,8 @@ services:
     name: learnsense-api
     runtime: python
     rootDir: backend
-    buildCommand: pip install -r requirements.txt && flask db upgrade
-    startCommand: gunicorn --bind 0.0.0.0:$PORT app:app
+    buildCommand: pip install -r requirements.txt
+    startCommand: flask db upgrade && gunicorn --bind 0.0.0.0:$PORT app:app
     envVars:
       - key: DATABASE_URL
         fromDatabase:
@@ -14,13 +14,17 @@ services:
         generateValue: true
       - key: FLASK_ENV
         value: "production"
+      - key: TRUST_PROXY
+        value: "1"
       - key: JWT_ACCESS_MINUTES
-        value: "1440"
+        value: "60"
       - key: JWT_REFRESH_DAYS
         value: "30"
       - key: DASHBOARD_URL
         sync: false
       - key: DASHBOARD_ORIGIN
+        sync: false
+      - key: EXTENSION_IDS
         sync: false
 
   - type: web
@@ -32,6 +36,18 @@ services:
       - path: /*
         name: X-Frame-Options
         value: DENY
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin
+      - path: /*
+        name: Strict-Transport-Security
+        value: max-age=31536000; includeSubDomains
+      - path: /*
+        name: Content-Security-Policy
+        value: "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
 databases:
   - name: learnsense-db

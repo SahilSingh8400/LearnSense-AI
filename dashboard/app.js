@@ -29,6 +29,12 @@
             "learnsense_access_token",
             refreshBody.access_token,
           );
+          if (refreshBody.refresh_token) {
+            localStorage.setItem(
+              "learnsense_refresh_token",
+              refreshBody.refresh_token,
+            );
+          }
           headers.Authorization = "Bearer " + refreshBody.access_token;
           r = await fetch(API + path, { ...options, headers });
         }
@@ -87,14 +93,14 @@
       const tr = document.createElement("tr");
       tr.innerHTML =
         '<td class="col-problem"><button class="problem-link"></button></td>' +
-        '<td class="good col-num">' + p.correct + '</td>' +
-        '<td class="bad col-num">' + p.wrong + '</td>' +
-        '<td class="col-num">' + p.attempts + '</td>' +
-        '<td class="col-num">' + p.accuracy + '%</td>' +
+        '<td class="good col-num">' + escapeHtml(p.correct) + '</td>' +
+        '<td class="bad col-num">' + escapeHtml(p.wrong) + '</td>' +
+        '<td class="col-num">' + escapeHtml(p.attempts) + '</td>' +
+        '<td class="col-num">' + escapeHtml(p.accuracy) + '%</td>' +
         '<td class="col-complexity"><span class="complexity-badge ' + badgeClass + '" title="' + escapeHtml(tooltip) + '"><span class="c-dot"></span>' +
         escapeHtml(compLabel) +
         '</span></td>' +
-        '<td class="col-date">' + fmt(p.last_solved_at) + '</td>';
+        '<td class="col-date">' + escapeHtml(fmt(p.last_solved_at)) + '</td>';
       const btn = tr.querySelector("button");
       btn.textContent = p.title;
       btn.title = p.title;
@@ -195,6 +201,7 @@
         e.message.toLowerCase().includes("auth")
       ) {
         localStorage.removeItem("learnsense_access_token");
+        localStorage.removeItem("learnsense_refresh_token");
         location.href = "extension-login.html";
       } else {
         if ($("overview-status")) $("overview-status").textContent = e.message;
@@ -380,18 +387,19 @@
       data.topics.forEach((t) => {
         const card = document.createElement("div");
         card.className = "topic-card";
-        const labelText = t.label || "Developing";
-        const labelClass = "label-" + labelText.toLowerCase();
-        const confPct = Math.round((t.confidence || 0) * 100);
+        const labelText = String(t.label || "Developing");
+        const labelClass = "label-" + labelText.toLowerCase().replace(/[^a-z-]/g, "");
+        const confPct = Math.max(0, Math.min(100, Math.round((Number(t.confidence) || 0) * 100)));
+        const seenCount = Math.max(0, parseInt(t.problems_seen, 10) || 1);
         card.innerHTML =
           '<div class="tc-name">' + escapeHtml(t.topic) + '</div>' +
-          '<div class="tc-score">' + t.score + ' <span style="font-size:12px;color:#7f8ba5;">/100</span></div>' +
-          '<span class="tc-label ' + labelClass + '">' + escapeHtml(labelText) + '</span>' +
+          '<div class="tc-score">' + escapeHtml(t.score) + ' <span style="font-size:12px;color:#7f8ba5;">/100</span></div>' +
+          '<span class="tc-label ' + escapeHtml(labelClass) + '">' + escapeHtml(labelText) + '</span>' +
           '<div class="conf-bar">' +
             '<div class="conf-bar-label">Evaluation confidence: ' + confPct + '%</div>' +
             '<div class="conf-track"><div class="conf-fill" style="width:' + confPct + '%"></div></div>' +
           '</div>' +
-          '<div class="tc-problems">' + (t.problems_seen || 1) + ' problem' + ((t.problems_seen || 1) > 1 ? 's' : '') + ' analyzed</div>';
+          '<div class="tc-problems">' + seenCount + ' problem' + (seenCount > 1 ? 's' : '') + ' analyzed</div>';
         grid.appendChild(card);
       });
     } catch (e) {
@@ -455,10 +463,24 @@
     if (report.skill_summary) {
       const card = document.createElement("div");
       card.className = "report-card full";
-      const scoreBadge = report.overall_dsa_score != null
-        ? '<span style="float:right;background:#7c6cff;color:#fff;padding:4px 10px;border-radius:8px;font-weight:700;font-size:12px;">Overall DSA Skill: ' + report.overall_dsa_score + '/100 (' + (report.skill_level || "Proficient") + ')</span>'
-        : '';
-      card.innerHTML = "<h3>AI Skill Summary " + scoreBadge + "</h3><p>" + escapeHtml(report.skill_summary) + "</p>";
+      const h3 = document.createElement("h3");
+      h3.textContent = "AI Skill Summary ";
+      if (report.overall_dsa_score != null) {
+        const badge = document.createElement("span");
+        badge.style.cssText =
+          "float:right;background:#7c6cff;color:#fff;padding:4px 10px;border-radius:8px;font-weight:700;font-size:12px;";
+        badge.textContent =
+          "Overall DSA Skill: " +
+          report.overall_dsa_score +
+          "/100 (" +
+          (report.skill_level || "Proficient") +
+          ")";
+        h3.appendChild(badge);
+      }
+      const summaryP = document.createElement("p");
+      summaryP.textContent = report.skill_summary;
+      card.appendChild(h3);
+      card.appendChild(summaryP);
       grid.appendChild(card);
     }
 
@@ -500,12 +522,28 @@
       report.recommendations.forEach((rec) => {
         const item = document.createElement("div");
         item.className = "rec-item";
-        const prio = (rec.priority || "high").toLowerCase();
+        const rawPrio = String(rec.priority || "high").toLowerCase();
+        const prio = rawPrio === "high" || rawPrio === "medium" || rawPrio === "low" ? rawPrio : "medium";
         const prioColor = prio === "high" ? "#ff6b6b" : prio === "medium" ? "#f0b429" : "#58d68d";
-        item.innerHTML =
-          '<span class="rec-priority" style="color:' + prioColor + ';border:1px solid ' + prioColor + ';border-radius:4px;">' + (rec.priority || "high").toUpperCase() + '</span>' +
-          '<div class="rec-topic">' + escapeHtml(rec.topic || "") + '</div>' +
-          '<div class="rec-reason">' + escapeHtml(rec.reason || "") + '</div>';
+
+        const badge = document.createElement("span");
+        badge.className = "rec-priority";
+        badge.style.color = prioColor;
+        badge.style.border = "1px solid " + prioColor;
+        badge.style.borderRadius = "4px";
+        badge.textContent = prio.toUpperCase();
+
+        const topicDiv = document.createElement("div");
+        topicDiv.className = "rec-topic";
+        topicDiv.textContent = rec.topic || "";
+
+        const reasonDiv = document.createElement("div");
+        reasonDiv.className = "rec-reason";
+        reasonDiv.textContent = rec.reason || "";
+
+        item.appendChild(badge);
+        item.appendChild(topicDiv);
+        item.appendChild(reasonDiv);
         card.appendChild(item);
       });
       grid.appendChild(card);
@@ -817,18 +855,28 @@
   // Utility
   // ============================================================
   function escapeHtml(str) {
-    const div = document.createElement("div");
-    div.textContent = str;
-    return div.innerHTML;
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   // ============================================================
   // Direct Auth & Extension Login (extension-login.html)
   // ============================================================
   function initDirectAuth() {
+    const authForm = $("auth-form");
     const btnSubmit = $("btn-submit");
     const btnReg = $("btn-register");
     const statusMsg = $("status-msg");
+
+    if (authForm) {
+      authForm.addEventListener("submit", function (e) {
+        e.preventDefault();
+      });
+    }
 
     function showMsg(text, isErr) {
       if (!statusMsg) return;
@@ -895,12 +943,20 @@
     }
   }
 
+  function getExtensionAuthCode() {
+    const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
+    const searchParams = new URLSearchParams(location.search);
+    return hashParams.get("code") || searchParams.get("code");
+  }
+
   window.handleExtensionLogin = async function () {
-    const p = new URLSearchParams(location.search);
-    const code = p.get("code");
+    const code = getExtensionAuthCode();
     if (!code) {
       return;
     }
+    try {
+      history.replaceState(null, "", location.pathname);
+    } catch (e) {}
     try {
       const r = await fetch(API + "/auth/exchange-dashboard-code", {
         method: "POST",
@@ -938,7 +994,21 @@
   };
 
   if ($("logout"))
-    $("logout").onclick = function () {
+    $("logout").onclick = async function () {
+      const accessToken = localStorage.getItem("learnsense_access_token") || "";
+      const refreshToken = localStorage.getItem("learnsense_refresh_token") || "";
+      if (accessToken) {
+        try {
+          await fetch(API + "/auth/logout", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: "Bearer " + accessToken,
+            },
+            body: JSON.stringify({ refresh_token: refreshToken }),
+          });
+        } catch (e) {}
+      }
       localStorage.removeItem("learnsense_access_token");
       localStorage.removeItem("learnsense_refresh_token");
       try {
@@ -962,6 +1032,12 @@
 
   // Initialize direct auth if on extension-login page
   initDirectAuth();
+
+  if ($("ext-status") && $("auth-form") && getExtensionAuthCode()) {
+    $("ext-status").style.display = "block";
+    $("auth-form").style.display = "none";
+    window.handleExtensionLogin();
+  }
 
   // Initialize tabs
   initTabs();

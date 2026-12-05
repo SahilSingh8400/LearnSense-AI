@@ -3,6 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://localhost:5000 http://127.0.0.1:5000 https:; object-src 'none'; base-uri 'self'; form-action 'self'"
+    />
     <title>LearnSense AI – Sign In</title>
     <link rel="icon" type="image/png" href="icons/icon48.png" />
     <link rel="stylesheet" href="style.css" />
@@ -105,7 +109,7 @@
         <p id="message" style="color: #7c6cff;">Connecting to extension...</p>
       </div>
 
-      <form id="auth-form" onsubmit="return false;">
+      <form id="auth-form">
         <div class="input-group">
           <label for="email">Email</label>
           <input type="email" id="email" placeholder="Enter your email" required autocomplete="email" />
@@ -123,15 +127,5 @@
 
     <script src="config.js"></script>
     <script src="app.js"></script>
-    <script>
-      window.addEventListener("load", function () {
-        const params = new URLSearchParams(location.search);
-        if (params.get("code") && window.handleExtensionLogin) {
-          document.getElementById("ext-status").style.display = "block";
-          document.getElementById("auth-form").style.display = "none";
-          window.handleExtensionLogin();
-        }
-      });
-    </script>
   </body>
 </html>

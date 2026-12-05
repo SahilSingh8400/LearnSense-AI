@@ -57,7 +57,10 @@
         settled = true;
         clearTimeout(timeout);
         window.removeEventListener("message", handler);
-        resolve({ code: data.code || "", lang: data.lang || "unknown" });
+        resolve({
+          code: typeof data.code === "string" ? data.code : "",
+          lang: typeof data.lang === "string" ? data.lang : "unknown",
+        });
       }
 
       window.addEventListener("message", handler);

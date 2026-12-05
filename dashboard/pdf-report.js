@@ -1234,13 +1234,17 @@
             const targetPageObjId = pageObjIds[pageIdx + 1] || pageObjIds[0];
             addRawObject(objId, `<< /Type /Annot /Subtype /Link /Rect [${x1} ${y1} ${x2} ${y2}] /Border [0 0 0] /A << /S /GoTo /D [ ${targetPageObjId} 0 R /XYZ 0 ${self.pageHeight} null ] >> >>`);
           } else if (annot.type === 'link_external') {
-            const safeUrl = annot.url.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+            const rawUrl = String(annot.url || '').replace(/[\r\n\x00-\x1f\x7f]/g, '');
+            const safeScheme = /^(https?:\/\/|mailto:)/i.test(rawUrl) ? rawUrl : 'https://leetcode.com/';
+            const safeUrl = self.escapeText(safeScheme);
             addRawObject(objId, `<< /Type /Annot /Subtype /Link /Rect [${x1} ${y1} ${x2} ${y2}] /Border [0 0 0] /A << /S /URI /URI (${safeUrl}) >> >>`);
           } else if (annot.type === 'widget_checkbox') {
-            addRawObject(objId, `<< /Type /Annot /Subtype /Widget /FT /Btn /T (${annot.fieldName}) /Rect [${x1} ${y1} ${x2} ${y2}] /Border [0 0 1] /BS << /W 1 /S /S >> /MK << /CA (4) >> /V /Off /AS /Off >>`);
+            const safeName = self.escapeText(String(annot.fieldName || '').replace(/[\r\n\x00-\x1f\x7f]/g, ''));
+            addRawObject(objId, `<< /Type /Annot /Subtype /Widget /FT /Btn /T (${safeName}) /Rect [${x1} ${y1} ${x2} ${y2}] /Border [0 0 1] /BS << /W 1 /S /S >> /MK << /CA (4) >> /V /Off /AS /Off >>`);
           } else if (annot.type === 'widget_text') {
-            const safeVal = (annot.defaultValue || '').replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
-            addRawObject(objId, `<< /Type /Annot /Subtype /Widget /FT /Tx /T (${annot.fieldName}) /Rect [${x1} ${y1} ${x2} ${y2}] /Border [0 0 0.8] /BS << /W 0.8 /S /S >> /DA (/F1 8.5 Tf 0.15 0.2 0.28 rg) /V (${safeVal}) /DV (${safeVal}) >>`);
+            const safeName = self.escapeText(String(annot.fieldName || '').replace(/[\r\n\x00-\x1f\x7f]/g, ''));
+            const safeVal = self.escapeText(String(annot.defaultValue || '').replace(/[\r\n\x00-\x1f\x7f]/g, ''));
+            addRawObject(objId, `<< /Type /Annot /Subtype /Widget /FT /Tx /T (${safeName}) /Rect [${x1} ${y1} ${x2} ${y2}] /Border [0 0 0.8] /BS << /W 0.8 /S /S >> /DA (/F1 8.5 Tf 0.15 0.2 0.28 rg) /V (${safeVal}) /DV (${safeVal}) >>`);
           }
         });
       });
